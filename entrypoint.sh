@@ -73,12 +73,30 @@ fi
 
 # The working directory, same story: 'ccd' sets CCD_HOST_WORKDIR only when the directory
 # has content on its side, so an empty /workdir means the daemon looked somewhere else.
-if [ -n "${CCD_HOST_WORKDIR:-}" ] && [ -z "$(ls -A /workdir 2>/dev/null)" ]; then
-  cat >&2 <<EOF
+if [ -n "${CCD_HOST_WORKDIR:-}" ]; then
+  workdir_err=""
+  workdir_ls="$(ls -A /workdir 2>&1)" || workdir_err="$workdir_ls"
+  if [ -n "$workdir_err" ] || [ -z "$workdir_ls" ]; then
+    # What is mounted there (virtiofs, fuse.sshfs, 9p, ext4, ...): it names the share.
+    workdir_mnt="$(awk '$2 == "/workdir" { print $3 " from " $1 }' /proc/mounts 2>/dev/null | tail -n 1)"
+    {
+      cat <<EOF
 ccd: the working directory did not arrive in the container.
   host path : $CCD_HOST_WORKDIR
+  mounted as: ${workdir_mnt:-?}
   daemon    : ${CCD_DOCKER_HOST_HINT:-the local socket}
 
+EOF
+      if [ -n "$workdir_err" ]; then
+        cat <<EOF
+The directory is mounted, but it cannot be listed from inside the container, even as root:
+  $workdir_err
+The daemon sees the path; something blocks access to it (SELinux labels, userns-remap,
+an NFS home with root_squash, or a VM share that lost its connection to the host —
+restart the VM in that case, e.g. 'colima restart').
+EOF
+      else
+        cat <<EOF
 It has content where ccd was started, but the Docker daemon mounted an empty directory:
 it resolves that path on *its own* filesystem and doesn't find it there.
 
@@ -86,7 +104,10 @@ Fix: start ccd from a path the daemon sees at the same location. When ccd runs i
 container and the daemon knows the directory under another path, translate it:
   CCD_HOST_PATH_MAP=<path here>=<path at the daemon>
 EOF
-  exit 78
+      fi
+    } >&2
+    exit 78
+  fi
 fi
 
 # Optional: map the container user to the host uid/gid so that bind mounts (Linux)

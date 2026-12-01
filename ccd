@@ -1283,6 +1283,45 @@ if [ "$rc" = "78" ]; then
       *"Docker Desktop"*) echo "  -> Docker Desktop: the daemon runs in a VM; check Settings > Resources > File sharing." ;;
       *"/snap/"*)         echo "  -> Docker from a snap: it is confined and cannot see every host path." ;;
     esac
+
+    # The working directory: walk up from it and ask the daemon what it sees at each
+    # level. Where the content stops tells a path that isn't shared at all (everything
+    # empty) from a share that is there but no longer follows the host (the parent lists
+    # the directory, yet it is empty inside).
+    probe_ls() {
+      "${NOCONV[@]}" docker run --rm --entrypoint ls -v "$1":/probe:ro "$IMAGE" -A /probe 2>&1
+    }
+    d="$(to_daemon_path "$MOUNT_SRC")"
+    if [ -n "$(ls -A "$MOUNT_SRC" 2>/dev/null)" ] && seen="$(probe_ls "$d")" && [ -z "$seen" ]; then
+      echo
+      echo "What the daemon sees along that path:"
+      echo "  $d : empty"
+      child="$(basename "$d")"; d="$(dirname "$d")"; found=0
+      for _ in 1 2 3 4 5 6; do
+        case "$d" in /|.|?:|?:/) break ;; esac
+        seen="$(probe_ls "$d")" || { echo "  $d : cannot be listed ($seen)"; found=3; break; }
+        if [ -z "$seen" ]; then
+          echo "  $d : empty"
+        elif printf '%s\n' "$seen" | grep -qxF -- "$child"; then
+          echo "  $d : $(printf '%s\n' "$seen" | wc -l | tr -d ' ') entries, '$child' among them"
+          found=1; break
+        else
+          echo "  $d : $(printf '%s\n' "$seen" | wc -l | tr -d ' ') entries, but no '$child'"
+          found=2; break
+        fi
+        child="$(basename "$d")"; d="$(dirname "$d")"
+      done
+      case "$found" in
+        1) echo "  -> The share is there, but '$child' comes through without its content: the VM's"
+           echo "     file share is out of step with the host. Restart it (colima restart, or restart"
+           echo "     Docker Desktop) and try again." ;;
+        2) echo "  -> The daemon has its own '$d', without '$child': that part of the path is"
+           echo "     not shared with it (or shared from somewhere else)." ;;
+        3) ;;
+        *) echo "  -> Nothing of that path exists at the daemon: it is not shared with it at all."
+           echo "     Colima: see 'mounts' in ~/.colima/<profile>/colima.yaml (default: your home)." ;;
+      esac
+    fi
   } >&2
 fi
 exit "$rc"
