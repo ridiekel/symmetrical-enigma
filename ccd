@@ -51,6 +51,16 @@ esac
 # ourselves. Do NOT export these globally: curl.exe/wget.exe still need the conversion.
 NOCONV=(env MSYS_NO_PATHCONV=1 'MSYS2_ARG_CONV_EXCL=*')
 
+# Which Docker daemon ccd talks to. By default: whatever the docker CLI would use (the
+# active context, or DOCKER_HOST). CCD_DOCKER_CONTEXT pins ccd to one context regardless
+# of what 'docker context use' was last pointed at — e.g. a machine with several Colima
+# profiles, where only one of them shares your home directory. It is a deliberate choice
+# for ccd alone, so it also beats a DOCKER_HOST from the environment.
+if [ -n "${CCD_DOCKER_CONTEXT:-}" ]; then
+  export DOCKER_CONTEXT="$CCD_DOCKER_CONTEXT"
+  unset DOCKER_HOST
+fi
+
 # Host path as the native docker client wants it: C:/Users/... on Windows, unchanged elsewhere.
 to_host_path() {
   if [ "$IS_WINDOWS" = "1" ] && command -v cygpath >/dev/null 2>&1; then
@@ -402,8 +412,15 @@ start_docker() {
   case "$OS" in
     Darwin)
       if command -v colima >/dev/null 2>&1; then
-        echo "Starting Colima..."
-        colima start
+        # A pinned Colima context names its profile: 'colima' is the default one,
+        # 'colima-<profile>' any other. Not pinned: leave the choice to colima itself.
+        case "${CCD_DOCKER_CONTEXT:-}" in
+          colima)    colima_args=(-p default) ;;
+          colima-?*) colima_args=(-p "${CCD_DOCKER_CONTEXT#colima-}") ;;
+          *)         colima_args=() ;;
+        esac
+        echo "Starting Colima${colima_args[1]:+ (profile '${colima_args[1]}')}..."
+        colima start ${colima_args[@]+"${colima_args[@]}"}
       elif [ -d /Applications/Docker.app ]; then
         echo "Starting Docker Desktop..."
         open -a Docker
@@ -1284,43 +1301,69 @@ if [ "$rc" = "78" ]; then
       *"/snap/"*)         echo "  -> Docker from a snap: it is confined and cannot see every host path." ;;
     esac
 
-    # The working directory: walk up from it and ask the daemon what it sees at each
-    # level. Where the content stops tells a path that isn't shared at all (everything
-    # empty) from a share that is there but no longer follows the host (the parent lists
-    # the directory, yet it is empty inside).
+    # The working directory: walk up from it and compare, level by level, what the daemon
+    # sees with what is here. A directory that exists at the daemon proves nothing: asked
+    # to mount a path it doesn't have, the daemon creates it (empty, with all its parents),
+    # so after one failed run the whole path "exists" there. What tells the cases apart is
+    # whether the daemon sees the *other* entries the host has at that level:
+    #   - it does: that level is shared, the content got lost below it (a stale VM share);
+    #   - it doesn't: the daemon has that path on a filesystem of its own, not shared.
     probe_ls() {
       "${NOCONV[@]}" docker run --rm --entrypoint ls -v "$1":/probe:ro "$IMAGE" -A /probe 2>&1
     }
-    d="$(to_daemon_path "$MOUNT_SRC")"
-    if [ -n "$(ls -A "$MOUNT_SRC" 2>/dev/null)" ] && seen="$(probe_ls "$d")" && [ -z "$seen" ]; then
+    count() { if [ -z "$1" ]; then echo 0; else printf '%s\n' "$1" | wc -l | tr -d ' '; fi; }
+    d="$(to_daemon_path "$MOUNT_SRC")"; hd="$MOUNT_SRC"
+    if [ -n "$(ls -A "$hd" 2>/dev/null)" ] && seen="$(probe_ls "$d")" && [ -z "$seen" ]; then
       echo
-      echo "What the daemon sees along that path:"
-      echo "  $d : empty"
-      child="$(basename "$d")"; d="$(dirname "$d")"; found=0
+      echo "What the daemon sees along that path (and what is there on this side):"
+      echo "  $d : empty (here: $(count "$(ls -A "$hd" 2>/dev/null)") entries)"
+      found=0
       for _ in 1 2 3 4 5 6; do
+        child="$(basename "$d")"; d="$(dirname "$d")"; hd="$(dirname "$hd")"
         case "$d" in /|.|?:|?:/) break ;; esac
         seen="$(probe_ls "$d")" || { echo "  $d : cannot be listed ($seen)"; found=3; break; }
-        if [ -z "$seen" ]; then
-          echo "  $d : empty"
-        elif printf '%s\n' "$seen" | grep -qxF -- "$child"; then
-          echo "  $d : $(printf '%s\n' "$seen" | wc -l | tr -d ' ') entries, '$child' among them"
-          found=1; break
-        else
-          echo "  $d : $(printf '%s\n' "$seen" | wc -l | tr -d ' ') entries, but no '$child'"
+        here="$(ls -A "$hd" 2>/dev/null || true)"
+        # Entries of this side that the daemon doesn't show at that level.
+        missing="$(comm -23 <(printf '%s\n' "$here" | LC_ALL=C sort) <(printf '%s\n' "$seen" | LC_ALL=C sort) | sed '/^$/d')"
+        echo "  $d : $(count "$seen") entries (here: $(count "$here"), of which $(count "$missing") not at the daemon)"
+        if [ -n "$missing" ]; then
           found=2; break
+        elif [ "$(count "$here")" -gt 1 ]; then
+          found=1; break
         fi
-        child="$(basename "$d")"; d="$(dirname "$d")"
+        # One entry on both sides: the daemon could have made that itself. Look higher.
       done
       case "$found" in
-        1) echo "  -> The share is there, but '$child' comes through without its content: the VM's"
-           echo "     file share is out of step with the host. Restart it (colima restart, or restart"
-           echo "     Docker Desktop) and try again." ;;
-        2) echo "  -> The daemon has its own '$d', without '$child': that part of the path is"
-           echo "     not shared with it (or shared from somewhere else)." ;;
+        1) echo "  -> The daemon sees the host's '$d', but what is below '$child' doesn't come"
+           echo "     through: the VM's file share is out of step with the host. Restart the VM"
+           echo "     (colima restart [-p <profile>], or restart Docker Desktop) and try again." ;;
+        2) echo "  -> The daemon's '$d' is not the one on this machine: it lacks what is here."
+           echo "     That path is not shared with the daemon; what it does show there, it created"
+           echo "     itself on earlier attempts to mount it (so did the config directory's copy)." ;;
         3) ;;
-        *) echo "  -> Nothing of that path exists at the daemon: it is not shared with it at all."
-           echo "     Colima: see 'mounts' in ~/.colima/<profile>/colima.yaml (default: your home)." ;;
+        *) echo "  -> Nothing of this machine shows up along that path: it is not shared with the daemon." ;;
       esac
+
+      # Colima: every profile is a VM of its own, with its own list of shared directories.
+      # The socket of the active context names the profile; show what that one shares.
+      colima_sock="${DOCKER_HOST:-${DAEMON_ENDPOINT:-}}"
+      colima_dir="$(dirname "${colima_sock#unix://}")"
+      if [ "$found" != 1 ] && [ "$colima_sock" != "${colima_sock#unix://}" ] && [ -f "$colima_dir/colima.yaml" ]; then
+        colima_profile="$(basename "$colima_dir")"
+        echo
+        echo "Colima profile '$colima_profile' shares these directories ($colima_dir/colima.yaml):"
+        mounts="$(awk '/^mounts:/ { on = 1; print; next } on && /^[^ \t#-]/ { exit } on && !/^[ \t]*(#|$)/' "$colima_dir/colima.yaml" 2>/dev/null || true)"
+        case "$mounts" in
+          ""|"mounts: []"*)
+            echo "  (none listed, which is Colima's default: your home directory, read-write)"
+            echo "So this path should be shared: 'colima restart -p $colima_profile' to bring the share back." ;;
+          *)
+            printf '%s\n' "$mounts" | sed 's/^/  /'
+            echo "Either add this directory there ('colima stop -p $colima_profile', edit, start again),"
+            echo "or run ccd against a profile that does share it: 'docker context ls' lists them,"
+            echo "CCD_DOCKER_CONTEXT=<name> (e.g. 'colima', the default profile) pins ccd to one." ;;
+        esac
+      fi
     fi
   } >&2
 fi

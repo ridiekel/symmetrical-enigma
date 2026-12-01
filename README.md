@@ -372,6 +372,23 @@ alias ccd-proj='CCD_MOUNTS=$HOME/shared-libs:/libs:ro ccd'
 On Git Bash, write `SRC` in the `/c/Users/...` form — in `C:/Users/...` the `:` after the
 drive letter would be read as the `SRC`/`DST` separator.
 
+### Choosing the Docker daemon (`CCD_DOCKER_CONTEXT`)
+
+`ccd` talks to the daemon the `docker` CLI would use: the active context (`docker context
+use …`) or `DOCKER_HOST`. With several daemons on one machine — a few Colima profiles,
+say, each a VM of its own that shares its own set of directories — the active context
+changes with whatever you worked on last, and `ccd` then lands on a VM that doesn't see
+your home directory. Pin it:
+
+```bash
+export CCD_DOCKER_CONTEXT=colima   # Colima's default profile; 'docker context ls' lists all
+```
+
+`ccd` then uses that context for everything it does, whatever context is active and
+whatever `DOCKER_HOST` says; your other `docker` commands are not affected. When it has to
+start Colima itself, it starts the profile the context belongs to (`colima` is the default
+profile, `colima-<profile>` any other).
+
 ### Running ccd inside a container (`CCD_HOST_PATH_MAP`)
 
 `ccd` hands host paths to `docker run -v`, and the Docker *daemon* resolves those on its
@@ -694,6 +711,10 @@ yourself and point `CLAUDE_IMAGE` at it (see
   `ccd --docker` or `ccd --dind` (see [Docker-in-Docker](#docker-in-docker-testcontainers-docker-compose)).
   On Linux `ccd` locates the socket via the docker context; if `docker context inspect`
   returns nothing usable, use `--dind` (own daemon in the container).
+- **`the config directory did not arrive in the container` on a machine with several
+  Colima profiles** — the active docker context points at a profile whose VM doesn't share
+  your home directory. Pin `ccd` to one that does:
+  [`CCD_DOCKER_CONTEXT`](#choosing-the-docker-daemon-ccd_docker_context).
 - **testcontainers: connection refused on the started container** — in DooD on Linux,
   `--network host` (automatic with `--docker`) provides localhost access; on macOS
   `TESTCONTAINERS_HOST_OVERRIDE` handles it. In DinD you connect via `localhost` anyway.
