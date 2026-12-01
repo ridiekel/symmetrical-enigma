@@ -59,6 +59,30 @@ NOCONV=(env MSYS_NO_PATHCONV=1 'MSYS2_ARG_CONV_EXCL=*')
 if [ -n "${CCD_DOCKER_CONTEXT:-}" ]; then
   export DOCKER_CONTEXT="$CCD_DOCKER_CONTEXT"
   unset DOCKER_HOST
+  # A context that does not exist must stop ccd here. Further down it only looks like
+  # "Docker is not running": ccd would try to start a runtime (and 'colima start -p
+  # <typo>' creates a brand-new VM), wait out the timeout and only then say so.
+  # One exception: the context of a Colima profile that exists but is not running may
+  # be missing until Colima starts it, so that case goes on to start_docker.
+  if command -v docker >/dev/null 2>&1 \
+      && ! docker context inspect "$CCD_DOCKER_CONTEXT" >/dev/null 2>&1; then
+    pinned_profile=""
+    case "$CCD_DOCKER_CONTEXT" in
+      colima)    pinned_profile=default ;;
+      colima-?*) pinned_profile="${CCD_DOCKER_CONTEXT#colima-}" ;;
+    esac
+    if [ -z "$pinned_profile" ] || ! command -v colima >/dev/null 2>&1 \
+        || ! colima list 2>/dev/null | awk 'NR > 1 { print $1 }' | grep -Fqx -- "$pinned_profile"; then
+      {
+        echo "CCD_DOCKER_CONTEXT is set to '$CCD_DOCKER_CONTEXT', but there is no Docker context with that name."
+        [ -z "$pinned_profile" ] || echo "There is no Colima profile '$pinned_profile' either, so nothing was started."
+        echo "These contexts exist:"
+        docker context ls --format '  {{.Name}}  {{.DockerEndpoint}}' 2>/dev/null || true
+        echo "Set CCD_DOCKER_CONTEXT to one of them, or unset it."
+      } >&2
+      exit 1
+    fi
+  fi
 fi
 
 # Host path as the native docker client wants it: C:/Users/... on Windows, unchanged elsewhere.
@@ -391,8 +415,10 @@ private_dir "$SSH_DIR"
 VIBE_DIR="$CONFIG_DIR/vibe"
 private_dir "$VIBE_DIR"
 
+# Why the last 'docker info' failed: the daemon's own words, kept for the timeout message.
+DOCKER_ERR=""
 docker_running() {
-  docker info >/dev/null 2>&1
+  DOCKER_ERR="$(docker info 2>&1 >/dev/null)"
 }
 
 wait_for_docker() {
@@ -405,7 +431,31 @@ wait_for_docker() {
     sleep 1
   done
   echo "Docker did not start within the timeout." >&2
+  explain_docker_down
   return 1
+}
+
+# A bare "did not start" says nothing when the runtime itself reports it is running: the
+# usual cause then is that ccd asks a different daemon than the one that was started.
+explain_docker_down() {
+  local ctx endpoint
+  ctx="$(docker context show 2>/dev/null || true)"
+  endpoint="${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}"
+  {
+    echo "  docker context : ${ctx:-?}${CCD_DOCKER_CONTEXT:+ (pinned by CCD_DOCKER_CONTEXT)}"
+    echo "  endpoint       : ${endpoint:-unknown}"
+    [ -z "$DOCKER_ERR" ] || printf '%s\n' "$DOCKER_ERR" | tail -n 3 | sed 's/^/  docker says    : /'
+    if [ -z "$endpoint" ]; then
+      echo "That context does not exist. These do:"
+      docker context ls --format '  {{.Name}}  {{.DockerEndpoint}}' 2>/dev/null || true
+      [ -z "${CCD_DOCKER_CONTEXT:-}" ] || echo "Set CCD_DOCKER_CONTEXT to one of them, or unset it."
+    elif [ "$OS" = Darwin ] && command -v colima >/dev/null 2>&1; then
+      echo "Colima's own view:"
+      colima list 2>&1 | sed 's/^/  /' || true
+      echo "A profile that is Running with runtime 'docker' but no answer on its socket is"
+      echo "stuck: 'colima restart${colima_args[1]:+ -p ${colima_args[1]}}'. Runtime 'containerd' has no Docker daemon at all."
+    fi
+  } >&2
 }
 
 start_docker() {

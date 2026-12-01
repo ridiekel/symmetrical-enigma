@@ -389,6 +389,10 @@ whatever `DOCKER_HOST` says; your other `docker` commands are not affected. When
 start Colima itself, it starts the profile the context belongs to (`colima` is the default
 profile, `colima-<profile>` any other).
 
+A name that is not a Docker context stops `ccd` right away, with the list of contexts
+that do exist; it does not try to start anything. The one exception is the context of a
+Colima profile that exists but is stopped: `ccd` starts that profile as usual.
+
 ### Running ccd inside a container (`CCD_HOST_PATH_MAP`)
 
 `ccd` hands host paths to `docker run -v`, and the Docker *daemon* resolves those on its
