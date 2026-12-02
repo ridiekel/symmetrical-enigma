@@ -42,7 +42,9 @@ Based on `ubuntu:26.04`, including:
 - **Mistral Vibe** (`mistral-vibe`), started with [`vibed`](#mistral-vibe-vibed)
 - **Node.js LTS**, **Python 3** (`pip`, `venv`, `pipx`)
 - **GraalVM 25** (full JDK + `native-image`) and **Maven** via SDKMAN
-- Tooling: `git`, `git-lfs`, `ripgrep`, `fd`, `fzf`, `jq`, `gitleaks`, `build-essential`, …
+- Tooling: `git`, `git-lfs`, `gh` (latest, from GitHub's own apt repository, with the
+  `gh stack` extension for stacked pull requests), `ripgrep`, `fd`, `fzf`, `jq`, `gitleaks`,
+  `build-essential`, …
 - **Chromium** (headless) for screenshots, HTML/PDF rendering and e2e tests
 - `xclip` / `wl-clipboard`, used by the [clipboard bridge](#pasting-images-clipboard-bridge) that makes image paste work
 

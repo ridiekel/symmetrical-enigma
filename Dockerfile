@@ -71,7 +71,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 # Base + tooling that Claude Code often expects
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl wget ca-certificates gnupg \
-    git git-lfs gh \
+    git git-lfs \
     ripgrep fd-find fzf jq \
     less vim nano \
     unzip zip tar \
@@ -89,6 +89,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tzdata \
     bind9-dnsutils \
     && rm -rf /var/lib/apt/lists/*
+
+# GitHub CLI from GitHub's own apt repository (cli.github.com) rather than Ubuntu's archive,
+# which freezes gh at whatever version the release shipped with and so misses newer
+# subcommands and API changes. The repo's 'stable' suite is the same for every Ubuntu
+# codename. As with the other 'latest' tools, the newest version is picked up whenever this
+# layer is rebuilt: on 'ccd --rebuild' or the periodic max-age rebuild.
+RUN set -eux; \
+    install -d -m 0755 /etc/apt/keyrings; \
+    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+      -o /etc/apt/keyrings/githubcli-archive-keyring.gpg; \
+    chmod 0644 /etc/apt/keyrings/githubcli-archive-keyring.gpg; \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+      > /etc/apt/sources.list.d/github-cli.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends gh; \
+    # Fail the build if apt picked Ubuntu's own (older) package after all.
+    apt-cache policy gh | grep -A1 -F '***' | grep -q cli.github.com; \
+    rm -rf /var/lib/apt/lists/*; \
+    gh --version
 
 # Ubuntu marks its Python as "externally managed" (PEP 668), which makes a plain
 # 'pip install X' abort with an error instead of installing. In a throwaway container
@@ -332,6 +351,22 @@ RUN set -eux; \
 # in root-owned /opt and a --rm container would lose the upgrade anyway. Same story as
 # Claude Code's auto-updater above — 'ccd --rebuild' is the update path.
 ENV VIBE_ENABLE_UPDATE_CHECKS=false
+
+# gh-stack, GitHub's extension for stacked pull requests ('gh stack init|add|submit|...').
+# gh keeps extensions per user under ~/.local/share/gh/extensions, so it is installed as
+# 'claude' (gosu, since this part of the file runs as root); the entrypoint's chown of the
+# home directory keeps it usable when the uid is remapped to the host's. Home is not a
+# volume, so an extension installed by hand in a session would be gone on the next start.
+# Late, separate layer for the same cache reason as above; refreshed on 'ccd --rebuild' and
+# the periodic max-age rebuild. Pin with '--build-arg GH_STACK_VERSION=v0.3.0'.
+ARG GH_STACK_VERSION=latest
+RUN set -eux; \
+    pin=""; \
+    [ "$GH_STACK_VERSION" = latest ] || pin="--pin=${GH_STACK_VERSION}"; \
+    gosu claude gh extension install github/gh-stack $pin; \
+    gosu claude gh stack --help > /dev/null; \
+    # Not 'gh extension list': that one wants a login. The manifest shows the version.
+    cat /home/claude/.local/share/gh/extensions/gh-stack/manifest.yml
 
 # QEMU for 'ccd --dind=vm' (only the system emulator for this image's own architecture),
 # plus the guest from the 'ccd-vm' stage. e2fsprogs formats the VM's Docker data disk on
