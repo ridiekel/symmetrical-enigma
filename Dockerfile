@@ -368,6 +368,18 @@ RUN set -eux; \
     # Not 'gh extension list': that one wants a login. The manifest shows the version.
     cat /home/claude/.local/share/gh/extensions/gh-stack/manifest.yml
 
+# gh-actions-lock, GitHub's extension that writes and verifies the Actions dependency
+# lockfile ('gh actions-lock'), pinning every action a workflow uses to an exact commit.
+# Installed as 'claude' for the same reasons as gh-stack above. Pin with
+# '--build-arg GH_ACTIONS_LOCK_VERSION=v0.5.1'.
+ARG GH_ACTIONS_LOCK_VERSION=latest
+RUN set -eux; \
+    pin=""; \
+    [ "$GH_ACTIONS_LOCK_VERSION" = latest ] || pin="--pin=${GH_ACTIONS_LOCK_VERSION}"; \
+    gosu claude gh extension install github/gh-actions-lock $pin; \
+    gosu claude gh actions-lock --help > /dev/null; \
+    cat /home/claude/.local/share/gh/extensions/gh-actions-lock/manifest.yml
+
 # QEMU for 'ccd --dind=vm' (only the system emulator for this image's own architecture),
 # plus the guest from the 'ccd-vm' stage. e2fsprogs formats the VM's Docker data disk on
 # first use. Late layers for the same cache reason as above.
