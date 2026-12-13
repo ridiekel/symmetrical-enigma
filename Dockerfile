@@ -141,15 +141,22 @@ RUN ln -s "$(which fdfind)" /usr/local/bin/fd
 RUN pip3 install --root-user-action=ignore uv \
     && uv --version && uvx --version
 
-# Docker binaries + compose plugin. Needed to run tests from inside the container that
-# start containers themselves (testcontainers, docker compose, ...). We install both the
+# Docker binaries + compose and buildx plugins. Needed to run tests from inside the container
+# that start containers themselves (testcontainers, docker compose, ...). We install both the
 # client (for DooD mode with the host socket) and the daemon binaries dockerd/containerd/
 # runc (for DinD mode with its own daemon in the container). The static binaries are
-# independent of the Ubuntu codename in the Docker apt repo.
+# independent of the Ubuntu codename in the Docker apt repo. Without buildx, 'docker build'
+# falls back to the deprecated legacy builder, and fails outright under DOCKER_BUILDKIT=1.
 ARG DOCKER_VERSION=27.5.1
 ARG COMPOSE_VERSION=2.32.4
+ARG BUILDX_VERSION=0.39.1
 RUN set -eux; \
     arch="$(uname -m)"; \
+    case "$arch" in \
+      x86_64) goarch=amd64 ;; \
+      aarch64) goarch=arm64 ;; \
+      *) echo "no buildx build for $arch" >&2; exit 1 ;; \
+    esac; \
     curl -fsSL "https://download.docker.com/linux/static/stable/${arch}/docker-${DOCKER_VERSION}.tgz" -o /tmp/docker.tgz; \
     tar -xzf /tmp/docker.tgz -C /tmp; \
     install -m 0755 /tmp/docker/* /usr/local/bin/; \
@@ -157,7 +164,11 @@ RUN set -eux; \
     mkdir -p /usr/local/lib/docker/cli-plugins; \
     curl -fsSL "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-${arch}" \
       -o /usr/local/lib/docker/cli-plugins/docker-compose; \
-    chmod 0755 /usr/local/lib/docker/cli-plugins/docker-compose
+    chmod 0755 /usr/local/lib/docker/cli-plugins/docker-compose; \
+    curl -fsSL "https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/buildx-v${BUILDX_VERSION}.linux-${goarch}" \
+      -o /usr/local/lib/docker/cli-plugins/docker-buildx; \
+    chmod 0755 /usr/local/lib/docker/cli-plugins/docker-buildx; \
+    docker buildx version
 
 # Node.js LTS (required for Claude Code)
 RUN curl -fsSL https://deb.nodesource.com/setup_lts.x | bash - \

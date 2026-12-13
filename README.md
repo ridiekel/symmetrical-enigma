@@ -443,7 +443,7 @@ then skips the automatic generation.
 
 Sometimes you run tests that start Docker containers themselves (e.g. [testcontainers](https://testcontainers.com/)
 or `docker compose`). Because Claude Code already runs *in* a container, `ccd` offers three
-modes for that via a startup flag. The `docker` CLI, the daemon binaries and the compose plugin
+modes for that via a startup flag. The `docker` CLI, the daemon binaries and the compose and buildx plugins
 are already in the image.
 
 All modes are **opt-in per run**. Without a flag the container is unprivileged and has no
