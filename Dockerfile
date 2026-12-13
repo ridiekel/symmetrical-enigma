@@ -27,15 +27,30 @@ RUN set -eux; \
     for s in mount-ro killprocs savecache; do ln -s "/etc/init.d/$s" "$R/etc/runlevels/shutdown/$s"; done; \
     echo ccd-vm > "$R/etc/hostname"; \
     printf 'auto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet dhcp\n' > "$R/etc/network/interfaces"; \
-    # vda = root (snapshot), vdb = docker data (volume), 'workdir' = the repo via 9p, mounted
-    # at the same path as in the ccd container so bind mounts of /workdir/... just work.
+    # vda = root (snapshot), vdb = docker data (volume).
     printf '%s\n' \
       '/dev/vda / ext4 rw,relatime 0 0' \
       '/dev/vdb /var/lib/docker ext4 rw,relatime,nofail 0 2' \
-      'workdir /workdir 9p trans=virtio,version=9p2000.L,msize=524288,nofail 0 0' \
       > "$R/etc/fstab"; \
-    mkdir -p "$R/workdir" "$R/var/lib/docker"; \
+    mkdir -p "$R/var/lib/docker"; \
     printf '9pnet_virtio\n9p\n' >> "$R/etc/modules"; \
+    # 'workdir' = the repo via 9p, mounted at the same path as in the ccd container (its real
+    # path on the host, base64 in ccd.workdir= on the kernel command line), so bind mounts
+    # of it just work. A boot service, so it is there before dockerd starts.
+    printf '%s\n' \
+      '#!/sbin/openrc-run' \
+      'description="Mount the ccd working directory (9p)"' \
+      'depend() { need localmount; before docker; }' \
+      'start() {' \
+      '  enc="$(tr " " "\n" < /proc/cmdline | sed -n "s/^ccd\.workdir=//p")"' \
+      '  d="$(printf %s "${enc:-L3dvcmtkaXI=}" | base64 -d)"' \
+      '  ebegin "Mounting $d"' \
+      '  mkdir -p "$d" && mount -t 9p -o trans=virtio,version=9p2000.L,msize=524288 workdir "$d"' \
+      '  eend $?' \
+      '}' \
+      > "$R/etc/init.d/ccd-workdir"; \
+    chmod 0755 "$R/etc/init.d/ccd-workdir"; \
+    ln -s /etc/init.d/ccd-workdir "$R/etc/runlevels/boot/ccd-workdir"; \
     # The Docker API is published on TCP inside the guest; QEMU forwards it to 127.0.0.1:2375
     # in the ccd container only. Plain TCP is fine here: nothing outside the VM and the ccd
     # container can reach it.

@@ -94,12 +94,12 @@ to_host_path() {
   fi
 }
 
-# Source path of a bind mount, as the Docker *daemon* has to see it. Normally that is
-# just the host path. CCD_HOST_PATH_MAP translates it when ccd itself runs in a container
-# that talks to the daemon of its host or VM, where the same directory lives at another
-# path: "<path here>=<path at the daemon>", several separated by commas. The first
-# prefix that matches wins.
-to_daemon_path() {
+# A path as the Docker daemon knows it. Normally that is just the host path.
+# CCD_HOST_PATH_MAP translates it when ccd itself runs in a container that talks to the
+# daemon of its host or VM, where the same directory lives at another path:
+# "<path here>=<path at the daemon>", several separated by commas. The first prefix that
+# matches wins.
+map_daemon_path() {
   local p="$1" pair from to IFS=,
   for pair in ${CCD_HOST_PATH_MAP:-}; do
     from="${pair%%=*}"; to="${pair#*=}"
@@ -110,7 +110,12 @@ to_daemon_path() {
       "$from"/*) p="$to${p#"$from"}"; break ;;
     esac
   done
-  to_host_path "$p"
+  printf '%s\n' "$p"
+}
+
+# Source path of a bind mount, as the Docker *daemon* has to see it.
+to_daemon_path() {
+  to_host_path "$(map_daemon_path "$1")"
 }
 
 # Path for this shell: /c/Users/... on Windows, unchanged elsewhere.
@@ -120,6 +125,30 @@ to_unix_path() {
   else
     printf '%s\n' "$1"
   fi
+}
+
+# Where a host directory shows up in the container: at its real path on the host (as the
+# daemon knows it, in the /c/Users/... form on Windows), so paths that scripts write down
+# in the container also mean something on the host, and the other way round. Prints
+# nothing when that path would cover a part of the image the container needs; the caller
+# then falls back to a fixed location.
+container_path() {
+  local p
+  p="$(to_unix_path "$(map_daemon_path "$1")")"
+  p="${p%/}"
+  case "$p" in
+    ""|/*/..|/*/../*|/*/.|/*/./*) return 0 ;;
+    /*) ;;
+    *) return 0 ;;
+  esac
+  case "$p" in
+    /bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib32|/lib32/*|/lib64|/lib64/*|/usr|/usr/*) return 0 ;;
+    /etc|/etc/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/run|/run/*|/boot|/boot/*) return 0 ;;
+    /root|/root/*|/tmp|/var|/var/lib|/var/lib/docker|/var/lib/docker/*) return 0 ;;
+    /var/lib/ccd-vm|/var/lib/ccd-vm/*|/opt|/opt/ccd-vm|/opt/ccd-vm/*|/mnt|/home) return 0 ;;
+    /home/claude|/home/claude/.*) return 0 ;;
+  esac
+  printf '%s\n' "$p"
 }
 
 # Parse ccd's own startup args; everything else is passed through to 'claude' unchanged.
@@ -141,7 +170,7 @@ to_unix_path() {
 #   --host-net                run with --network host: localhost in the container is the
 #                             host's localhost (see the security note in the README)
 #   --mount SRC[:DST][:ro]    mount an extra host directory (repeatable); DST defaults
-#                             to /mnt/<basename of SRC>. Also via CCD_MOUNTS (comma-separated).
+#                             to the same path as on the host. Also via CCD_MOUNTS (comma-separated).
 DOCKER_MODE=""
 PRUNE=0
 REBUILD=0
@@ -1246,7 +1275,8 @@ fi
 # Extra mounts (--mount / CCD_MOUNTS)
 # ---------------------------------------------------------------------------
 # Extra host directories besides the repo itself — a second repo, a data directory, ...
-# Spec: SRC[:DST][:ro]. DST defaults to /mnt/<basename of SRC>; a trailing ':ro' makes
+# Spec: SRC[:DST][:ro]. DST defaults to SRC's real path on the host (/mnt/<basename of
+# SRC> when that path is taken by the image itself); a trailing ':ro' makes
 # the mount read-only in the container. On Git Bash write SRC in the /c/Users/... form,
 # so the ':' of 'C:' can't be mistaken for the SRC/DST separator.
 add_extra_mount() {
@@ -1266,7 +1296,10 @@ add_extra_mount() {
     echo "--mount: host directory '$1' does not exist (or is not a directory)." >&2
     exit 1
   fi
-  [ -z "$dst" ] && dst="/mnt/$(basename "$src")"
+  if [ -z "$dst" ]; then
+    dst="$(container_path "$src")"
+    [ -n "$dst" ] || dst="/mnt/$(basename "$src")"
+  fi
   case "$dst" in
     /*) ;;
     *)  echo "--mount: container path '$dst' must be absolute." >&2
@@ -1291,22 +1324,31 @@ done
 # Determine what we mount. If we're in a git repo, mount the repo root (so the
 # .git directory comes along into the container and commit/push work) and set the working
 # directory to the subfolder where you ran 'ccd'. Outside a repo: just $PWD as before.
+# It goes in at its real path on the host, not at a fixed /workdir: scripts that write a
+# path down (a config file, a docker compose bind mount, a generated report) then write
+# one that exists on the host too.
 MOUNT_SRC="$PWD"
-WORKDIR_IN="/workdir"
+REL=""
 if GIT_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"; then
   # Under Git Bash git.exe answers with a Windows path (C:/Users/...) while $PWD is
   # /c/Users/... — without this the prefix below strips nothing and the working
-  # directory becomes /workdir/c/Users/...
+  # directory ends up wrong.
   GIT_ROOT="$(to_unix_path "$GIT_ROOT")"
   MOUNT_SRC="$GIT_ROOT"
   REL="${PWD#"$GIT_ROOT"}"          # e.g. "/subfolder", or empty at the root itself
-  WORKDIR_IN="/workdir${REL}"
 fi
+MOUNT_DST="$(container_path "$MOUNT_SRC")"
+if [ -z "$MOUNT_DST" ]; then
+  MOUNT_DST=/workdir
+  echo "Note: '$MOUNT_SRC' would cover a part of the image; it is mounted at /workdir instead." >&2
+fi
+WORKDIR_IN="$MOUNT_DST$REL"
+RUN_FLAGS+=(-e CCD_WORKDIR="$MOUNT_DST")
 
 # Mount check: bind mounts are resolved by the Docker *daemon*, on its own filesystem. When
 # the daemon runs elsewhere (a dind sidecar via DOCKER_HOST=tcp://..., a remote host) and
 # doesn't see our paths, it silently creates empty root-owned directories instead: no
-# login can be saved, a new SSH key appears every run, /workdir is empty. We drop a per-run
+# login can be saved, a new SSH key appears every run, the working directory is empty. We drop a per-run
 # token in the config dir; the entrypoint refuses to start if it doesn't see it.
 MOUNT_TOKEN="$(date +%s)-$$-$RANDOM"
 printf '%s\n' "$MOUNT_TOKEN" > "$CONFIG_DIR/.ccd-mount-check"
@@ -1329,7 +1371,7 @@ RUN_FLAGS+=(-e CCD_DOCKER_HOST_HINT="$DAEMON_HINT")
 
 rc=0
 "${NOCONV[@]}" "${DOCKER_RUN[@]}" run "${RUN_FLAGS[@]}" \
-  -v "$(to_daemon_path "$MOUNT_SRC")":/workdir \
+  -v "$(to_daemon_path "$MOUNT_SRC")":"$MOUNT_DST" \
   -v "$(to_daemon_path "$CONFIG_DIR")":/home/claude/.claude \
   -v "$(to_daemon_path "$SSH_DIR")":/home/claude/.ssh \
   -v "$(to_daemon_path "$VIBE_DIR")":/home/claude/.vibe \

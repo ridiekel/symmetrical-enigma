@@ -47,8 +47,8 @@ EOF
       else
         cat <<EOF
 Bind mounts are resolved by the Docker daemon on *its own* filesystem. This daemon does
-not see that path, so it created empty directories instead — login, SSH key and /workdir
-would all be wrong.
+not see that path, so it created empty directories instead — login, SSH key and the
+working directory would all be wrong.
 
 Fix: make that path available to the daemon at the *same* location.
   * dind sidecar in docker compose: mount the volume that holds it into the dind service
@@ -71,14 +71,18 @@ EOF
   fi
 fi
 
+# Where 'ccd' mounted the working directory: its real path on the host (/workdir only as a
+# fallback, and for an older ccd that doesn't say).
+CCD_WORKDIR="${CCD_WORKDIR:-/workdir}"
+
 # The working directory, same story: 'ccd' sets CCD_HOST_WORKDIR only when the directory
-# has content on its side, so an empty /workdir means the daemon looked somewhere else.
+# has content on its side, so an empty mount means the daemon looked somewhere else.
 if [ -n "${CCD_HOST_WORKDIR:-}" ]; then
   workdir_err=""
-  workdir_ls="$(ls -A /workdir 2>&1)" || workdir_err="$workdir_ls"
+  workdir_ls="$(ls -A "$CCD_WORKDIR" 2>&1)" || workdir_err="$workdir_ls"
   if [ -n "$workdir_err" ] || [ -z "$workdir_ls" ]; then
     # What is mounted there (virtiofs, fuse.sshfs, 9p, ext4, ...): it names the share.
-    workdir_mnt="$(awk '$2 == "/workdir" { print $3 " from " $1 }' /proc/mounts 2>/dev/null | tail -n 1)"
+    workdir_mnt="$(awk -v d="$CCD_WORKDIR" '$2 == d { print $3 " from " $1 }' /proc/mounts 2>/dev/null | tail -n 1)"
     {
       cat <<EOF
 ccd: the working directory did not arrive in the container.
@@ -189,7 +193,8 @@ grant_group_access() {
 #
 #   root disk  /opt/ccd-vm/root.qcow2, opened with snapshot=on -> clean root every session
 #   data disk  /var/lib/ccd-vm/docker.img (volume claude-vm-data) -> /var/lib/docker
-#   /workdir   shared over 9p at the same path, so bind mounts of /workdir/... work
+#   workdir    $CCD_WORKDIR shared over 9p and mounted at the same path in the guest (the
+#              path travels on the kernel command line), so bind mounts of it work
 #   network    QEMU user networking (no NET_ADMIN needed). The Docker API (2375) and the
 #              port range the guest hands out for published ports are forwarded to
 #              127.0.0.1 here, so testcontainers can reach its containers via localhost.
@@ -302,6 +307,8 @@ vm_start() {
   mem="${CCD_VM_MEMORY:-8G}"
   append="root=/dev/vda rootfstype=ext4 modules=ext4,virtio_blk console=$console quiet"
   append="$append sysctl.net.ipv4.ip_local_port_range=\"$lo $hi\""
+  # base64 keeps spaces and quotes in the path out of the command line's way.
+  append="$append ccd.workdir=$(printf '%s' "$CCD_WORKDIR" | base64 -w0)"
 
   echo "Starting the Docker VM ($accel, $cpus CPUs, $mem)..."
   rm -f "$VM_RUN/console.log" "$VM_RUN/monitor.sock" "$VM_RUN/qga.sock" "$VM_RUN/qemu.pid"
@@ -316,7 +323,7 @@ vm_start() {
       -device virtio-blk-pci,drive=data \
       -netdev "user,id=net0,$fwd" \
       -device virtio-net-pci,netdev=net0,romfile= \
-      -fsdev local,id=workdir,path=/workdir,security_model=none \
+      -fsdev "local,id=workdir,path=${CCD_WORKDIR//,/,,},security_model=none" \
       -device virtio-9p-pci,fsdev=workdir,mount_tag=workdir \
       -device virtio-rng-pci \
       -device virtio-serial-pci \

@@ -198,7 +198,10 @@ ccd --mount ~/data  # mount an extra host directory (see below)
 
 1. Checks whether Docker is running and starts it otherwise.
 2. Builds the image locally from the `Dockerfile` (only when needed — see below).
-3. Mounts the current directory at `/workdir` in the container.
+3. Mounts the current directory (the repo root, inside a git repo) in the container at the
+   **same path as on the host** — so paths that scripts write down in the container exist on
+   the host too. Only when that path would cover part of the image (`/usr/...`,
+   `/home/claude`, ...) does it fall back to `/workdir`.
 4. Keeps config/login in `~/.config/claude-docker` (mounted at `/home/claude/.claude`).
 5. Mounts your host `~/.m2` at `/home/claude/.m2` (Maven cache + `settings.xml`).
 
@@ -344,11 +347,11 @@ CCD_M2_DIR=~/work/.m2 ccd            # a different host directory
 
 ### Extra mounts (`--mount`)
 
-Besides the repo (at `/workdir`) you can mount additional host directories — a second
+Besides the repo you can mount additional host directories — a second
 repository, a shared data directory, a folder with reference docs:
 
 ```bash
-ccd --mount ~/other-repo                   # at /mnt/other-repo
+ccd --mount ~/other-repo                   # at the same path as on the host
 ccd --mount ~/datasets:/data               # choose the container path yourself
 ccd --mount ~/secrets-config:/cfg:ro       # read-only in the container
 ccd --mount ~/a --mount ~/b               # repeatable
@@ -360,7 +363,8 @@ The spec is `SRC[:DST][:ro]`:
 - **`SRC`** — the host directory. A relative path resolves against where you ran `ccd`.
   It must already exist: `ccd` refuses otherwise, because letting Docker create the bind
   source would leave a root-owned directory on your host.
-- **`DST`** (optional) — absolute path in the container; defaults to `/mnt/<basename of SRC>`.
+- **`DST`** (optional) — absolute path in the container; defaults to the same path as on
+  the host (`/mnt/<basename of SRC>` only when that path would cover part of the image).
 - **`:ro`** (optional) — mounts the directory read-only, so the session can read it but
   never change it.
 
@@ -417,7 +421,8 @@ export CCD_HOST_PATH_MAP=/home/me/Projects=/Users/me/Projects
 
 `ccd` then translates the source of every bind mount (the working directory, the config
 directory and the [clipboard bridge](#pasting-images-clipboard-bridge) inside it, `~/.m2`,
-`--mount`) with it.
+`--mount`) with it. The repo and `--mount` directories also land in the new container at
+the translated path — the host's path, not the one in your container.
 
 ### SSH / git over SSH
 
@@ -537,7 +542,7 @@ host
 | Speed | with KVM (Linux) the VM boots in seconds and runs at near-native speed. Without `/dev/kvm` (macOS, Windows, or a host VM without nested virtualisation) QEMU falls back to emulation: it works, but it is slow. |
 | Images | the VM's Docker data disk is a sparse file in the `claude-vm-data` volume; images survive the session. The VM's root disk is reset every session. |
 | Ports | the VM's dynamic port range (`30000-30199`, override with `CCD_VM_PORTS`) is forwarded to `127.0.0.1` in the container, so testcontainers works via `localhost` without configuration (the entrypoint sets `TESTCONTAINERS_CONNECTION_MODE=docker_host` and `TESTCONTAINERS_HOST_OVERRIDE=localhost`, unless you set them yourself — testcontainers-python would otherwise guess "DinD" and dial the gateway IP). Fixed ports (`-p 8080:80`, compose) need `CCD_VM_FORWARD=8080,5432`. |
-| Bind mounts | `/workdir` is shared into the VM (9p) at the same path, so `-v /workdir/...:/x` works. Other paths (`~/.m2`, `--mount` directories) are not visible in the VM — copy files in instead. |
+| Bind mounts | the repo is shared into the VM (9p) at the same path, so `-v $PWD/...:/x` works. Other paths (`~/.m2`, `--mount` directories) are not visible in the VM — copy files in instead. |
 | Shutdown | when Claude exits, the VM is powered off cleanly via the QEMU guest agent. A hard stop (`docker kill` of the ccd container) can corrupt the image store; `ccd` then reports the daemon crash and you start over with `docker volume rm claude-vm-data`. |
 
 Tuning (environment variables, passed on by `ccd`): `CCD_VM_CPUS` (default: all),
@@ -568,9 +573,10 @@ The volume itself keeps existing (now empty). To remove it entirely, you can als
 > security note above for why `--privileged` is needed.
 
 > **Bind mounts from the tests (DooD only):** in DooD, containers run on the
-> host daemon, so a bind mount to a path *in* the ccd container (e.g. `/workdir/...`)
-> doesn't exist on the host. testcontainers' `MountableFile`/`withCopyFileToContainer`
-> (copying) does work. In DinD this isn't an issue, since the daemon lives in the same container.
+> host daemon. The repo and `--mount` directories sit at their host paths in the ccd
+> container, so bind mounts of those work; any other path (e.g. `/tmp/...` in the
+> container) doesn't exist on the host. testcontainers' `MountableFile`/`withCopyFileToContainer`
+> (copying) always works. In DinD this isn't an issue, since the daemon lives in the same container.
 
 ### Reaching host services (`--host-net`)
 
@@ -653,8 +659,8 @@ The image contains a Chromium build (via Playwright, so it works on `arm64` too)
 screenshotting a local dev server, rendering HTML to PDF or running e2e tests:
 
 ```bash
-chromium --headless --screenshot=/workdir/shot.png --window-size=1280,900 http://localhost:3000
-chromium --headless --print-to-pdf=/workdir/report.pdf file:///workdir/report.html
+chromium --headless --screenshot=shot.png --window-size=1280,900 http://localhost:3000
+chromium --headless --print-to-pdf=report.pdf "file://$PWD/report.html"
 ```
 
 `chrome` and `google-chrome` point to the same wrapper, which adds `--no-sandbox` and
